@@ -60,6 +60,8 @@
 
 ## 快速开始
 
+**[单卡多玩家部署](server/docs/API.zh-CN.md#players)** · 建议先用两个密钥测试。玩家共享模型权重，各自保留游戏历史和缓存。上表为单玩家数据。
+
 以单台 **RTX 5090 D v2 Windows 电脑**为例：游戏和 Client 在 Windows 原生运行，Server 通过 WSL2 使用 Linux 推理依赖。**首次安装一次，以后只需启动服务再用 Python 运行客户端。** 若使用独立 Linux GPU 服务器，则无需 WSL2（见[分机部署说明](#remote-server)）。也可以不装 WSL2，直接在 Windows 上原生运行 Server（见[原生 Windows 方案](#native-windows-server)，尚未在各型号机器上经过充分测试）。
 
 <a id="prepare"></a>
@@ -69,7 +71,7 @@
 在已安装 Git 的 **Windows PowerShell** 中进入目标目录并克隆仓库：
 
 ```powershell
-git clone https://github.com/LumineResearch/Lumine2.git
+git clone -b feat/multi-user-gpu https://github.com/cartooncc/Lumine2-muiltUser.git Lumine2
 cd Lumine2
 ```
 
@@ -337,7 +339,7 @@ Lumine2/
 > **宿主机安全提示：** Lumine 2 通过**操作系统级键鼠事件**（而非游戏专用 API）进行操控，动作并非严格限定在游戏窗口内。异常输出、误点击或意外组合键可能触及桌面其他应用或系统弹窗，极端情况下存在修改/删除文件或改动系统设置的风险。我们建议仅在**隔离或专用测试环境**（如无个人敏感数据的虚拟机或专用测试机）、**受限用户账户**以及**持续人工值守**条件下运行，并随时准备按 **Ctrl+F12** 或 **Ctrl+C** 中断控制。
 
 - **合规使用与公平竞技：** Lumine 2 面向研究、个人单机体验、游戏测试与交互辅助等合规场景。请勿用于作弊外挂、在多人在线游戏中获取不公平优势或部署违反游戏服务条款的自动化脚本。
-- **网络暴露：** Server 不带鉴权，`start.sh` 默认监听 `0.0.0.0`，任何能访问该端口的人都可以向它发送请求，请仅在可信网络中使用。使用远端 Linux 服务器时，建议以 `SERVER_HOST=127.0.0.1 bash start.sh ...` 启动并通过 SSH 隧道连接（`ssh -L 8000:127.0.0.1:8000 <user>@<server>`），客户端 `MODEL_API_URL` 保持为 `http://127.0.0.1:8000/v1/chat/completions`；否则请用防火墙限制该端口的访问来源。
+- **网络暴露：** 未指定 `--player-keys` 时，Server 不带鉴权，`start.sh` 默认监听 `0.0.0.0`，任何能访问该端口的人都可以向它发送请求，请仅在可信网络中使用。使用远端 Linux 服务器时，建议以 `SERVER_HOST=127.0.0.1 bash start.sh ...` 启动并通过 SSH 隧道连接（`ssh -L 8000:127.0.0.1:8000 <user>@<server>`），客户端 `MODEL_API_URL` 保持为 `http://127.0.0.1:8000/v1/chat/completions`；否则请用防火墙限制该端口的访问来源。
 
 ## 许可证
 

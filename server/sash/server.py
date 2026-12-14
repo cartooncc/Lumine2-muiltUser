@@ -1,7 +1,7 @@
 """
 OpenAI-compatible /v1/chat/completions server for Qwen3.5.
 
-Designed for 1:1 game-instance mapping: one server process per game.
+Optional --player-keys gives each game its own session on a shared GPU.
 State is maintained across requests; each new call only prefills the
 delta (new user message) rather than re-prefilling the full history.
 
@@ -10,7 +10,7 @@ matches by calling evict_oldest_turn() on the GQA KV cache.
 
 Endpoints:
   POST /v1/chat/completions   — OpenAI-compatible inference
-  POST /reset                 — clear all state (new game / new episode)
+  POST /reset                 — clear the calling player’s state
   GET  /health                — liveness check + full state snapshot
 
 Logging:
@@ -69,6 +69,7 @@ from PIL import Image
 from transformers import AutoProcessor
 
 from sash import ENGINE, engine
+from sash.players import Player, PlayerPool, Turn, read_keys
 from sash.engine import GraphExecutor, Req, MODEL_PATH, DEVICE, DTYPE, _gumbel_argmax
 from sash.vision_preprocess import (
     HAS_TORCHVISION_JPEG,
@@ -139,6 +140,8 @@ _jit_emit_snap: dict | None = None
 def _emit(event: dict):
     """Emit a structured event to both stdout (summary) and the JSONL log."""
     global _jit_emit_snap
+    if _players is not None and (player := _players.current.get(None)) is not None:
+        event["player_slot"] = player.index
     ev   = event.get("event", "?")
     extra_jit: dict = {}
     if ev in ("request", "async_context_compact"):
@@ -220,9 +223,10 @@ def _describe_gpu(device: torch.device) -> dict:
     }
 
 
-def init_engine() -> None:
+def init_engine(player_keys=None) -> None:
     """Load weights, build the CUDA-graph executor and warm it up (TP rank 0)."""
     global _weights, _executor, _gpu_info, _processor, _ip, _ps, _ms, _tps, _ev
+    global _players
     print(f"Loading weights from {MODEL_PATH} ...", flush=True)
     _weights = engine.load_weights(MODEL_PATH)
     _executor = GraphExecutor(_weights)
@@ -235,8 +239,25 @@ def init_engine() -> None:
     if getattr(_executor, "_tp2_coord", None) is not None:
         import atexit
         atexit.register(_executor._tp2_coord.shutdown)
-    print("Model ready.", flush=True)
+    slots = {}
+    if player_keys:
+        for index, key in enumerate(player_keys, 1):
+            # CUDA graphs capture cache addresses. Each player needs its own
+            # executor and graphs, but the large weight tensors are shared.
+            try:
+                ex = _executor if index == 1 else GraphExecutor(_weights)
+                slots[key] = Player(index, _state if index == 1 else SessionState(), ex)
+                if index > 1 and not config.get_bool("SKIP_ENGINE_WARMUP"):
+                    ex.warmup()
+                    ex.reset()
+            except torch.cuda.OutOfMemoryError as exc:
+                raise RuntimeError(f"Insufficient VRAM for player {index}. "
+                                   "Reduce MAX_LEN or the number of keys.") from exc
     _warmup_and_arm_executor()
+    if slots:
+        _players = PlayerPool(slots)
+        print(f"Authenticated player slots: {len(slots)}", flush=True)
+    print("Model ready.", flush=True)
 
 
 # ── session state ─────────────────────────────────────────────────────────────
@@ -312,6 +333,7 @@ class SessionState:
         # total_turns / last_request_ts intentionally NOT reset
 
 
+_players: PlayerPool | None = None
 _state          = SessionState()
 _idle_secs      = 10.0     # overwritten by --idle-reset-secs at startup
 _kv_window      = 32768    # overwritten by --kv-window at startup
@@ -322,6 +344,15 @@ _inference_lock = threading.RLock()  # one GPU operation at a time (active turn 
 _tp2_health_cache: dict | None = None
 _context_compact_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="ctx-compact")
 _predecoded_tls = threading.local()
+
+
+def _session(player=None):
+    """Unbound inference in multi-user mode must never fall back to player one."""
+    if _players is None:
+        return _state, _executor
+    if player is None:
+        player = _players.current.get()
+    return player.state, player.executor
 
 
 def _cuda_sync() -> None:
@@ -345,7 +376,7 @@ def _max_decode_retries() -> int:
 def _refresh_tp2_health_cache_locked() -> dict | None:
     """Refresh cached Rank-1 TP2 health stats while _inference_lock is held."""
     global _tp2_health_cache
-    ex = _executor
+    _, ex = _session()
     tp2_coord = getattr(ex, "_tp2_coord", None)
     if tp2_coord is None:
         return None
@@ -439,8 +470,8 @@ def _inference_lock_contended() -> bool:
 
 
 async def _predecode_user_image_maybe_async(cur_user: dict) -> dict | None:
-    """Decode user image inline when uncontended; offload only when _inference_lock is held."""
-    if _inference_lock_contended():
+    """Allow CPU preprocessing to overlap other players’ GPU work."""
+    if _players is not None or _inference_lock_contended():
         return await asyncio.to_thread(_predecode_user_image_cpu, cur_user)
     return _predecode_user_image_cpu(cur_user)
 
@@ -451,6 +482,7 @@ def _async_context_compact_enabled() -> bool:
 
 
 def _drain_pending_context_compact_locked() -> None:
+    _state, _ = _session()
     fn = getattr(_state, "pending_compact_fn", None)
     if fn is not None:
         _state.pending_compact_fn = None
@@ -495,6 +527,7 @@ def _warmup_and_arm_executor() -> None:
 
 def _check_idle_reset():
     """Reset session state if _idle_secs > 0 and idle longer than _idle_secs."""
+    _state, _ = _session()
     has_context = _state.turn_kv_counts or (
         _reasoning and _state.reasoning_context is not None
     )
@@ -506,6 +539,7 @@ def _check_idle_reset():
 
 
 def _do_reset(source: str = "api"):
+    _state, _executor = _session()
     _emit({
         "event":        "reset",
         "source":       source,
@@ -732,6 +766,7 @@ def _prefill_reasoning(messages, ids, pv, thw):
     prefix (one bucket per round) and snapshots the GDN/cursor state right after
     it, before the current frame is prefilled. Warm turns prefill only the delta.
     """
+    _state, _executor = _session()
     if not _state.context_initialized:
         if _state.history and len(messages) > 1:
             start = int(messages[0]["role"] == "system")
@@ -819,6 +854,7 @@ def _prefill_reasoning(messages, ids, pv, thw):
 
 def _pending_prefix_len() -> int:
     """Tokens _prepend_pending_close will add to this prefill — 0, 1, 2, or 3."""
+    _state, _ = _session()
     if not _state.pending_close:
         return 0
     return ((0 if _state.pending_tail is None else 1)
@@ -841,6 +877,7 @@ def _prepend_pending_close(ids: torch.Tensor) -> torch.Tensor:
     prefill has actually written the tokens, so an overflow leaves the debt owed
     rather than silently dropping it.
     """
+    _state, _executor = _session()
     if not _state.pending_close:
         return ids
     prefix = _executor.turn_tail_ids(_state.pending_tail,
@@ -865,6 +902,7 @@ def _account_pending_close(kv_delta: int, rope_delta: int, carried: int) -> tupl
     either way.  The carried tokens are text, so they span one M-RoPE position
     each and both books move by the same amount.
     """
+    _state, _ = _session()
     if carried and _state.turn_kv_counts:
         _state.turn_kv_counts[-1]   += carried
         _state.turn_rope_counts[-1] += carried
@@ -885,6 +923,7 @@ def _check_capacity(n_new_tokens: int, auto_evict: bool = False):
     """Check KV buffer capacity.
     auto_evict=True (streaming): evict oldest turns until room is available.
     auto_evict=False (non-streaming): raise _KVOverflow so the caller can reset."""
+    _state, _executor = _session()
     n_cached = len(_state.turn_kv_counts)
     while True:
         kv_fill = _state.req.pos
@@ -926,6 +965,7 @@ def _check_capacity(n_new_tokens: int, auto_evict: bool = False):
 
 def _evict_one(n_cached: int) -> int:
     """Evict the oldest cached turn. Returns updated n_cached."""
+    _state, _executor = _session()
     ev_count    = _state.turn_kv_counts[0]
     ev_rope     = _state.turn_rope_counts[0]
     ev_mtp      = _state.turn_mtp_counts[0]
@@ -955,6 +995,7 @@ def _evict_one(n_cached: int) -> int:
 
 def _needs_mtp_trim() -> bool:
     """Return True if MTP draft cache spans can be trimmed now without affecting active turns."""
+    _state, _ = _session()
     if _reasoning:
         return any(
             _state.turn_mtp_counts[j] > 0
@@ -965,6 +1006,7 @@ def _needs_mtp_trim() -> bool:
 
 def _trim_mtp_cache() -> bool:
     """Trim old MTP draft cache spans; idempotent so post-response async and pre-turn fallback share one path."""
+    _state, _executor = _session()
     trimmed = False
     if _reasoning:
         for _j in range(_state.reasoning_prefix_turns, max(0, len(_state.turn_mtp_counts) - 1)):
@@ -996,6 +1038,7 @@ def _prefill_and_decode(
     timing_dict keys: preprocess_ms, prefill_ms, decode_ms, close_ms, n_prefill_tok, n_image_tok, n_generated.
     """
     # No-op when async compaction already trimmed after the previous response.
+    _state, _executor = _session()
     _trim_mtp_cache()
     e0, e1, e2, e3, e4 = _ev
 
@@ -1137,6 +1180,7 @@ def _decode_with_format_guard(first_tok, draft, max_tokens, action_only=False):
     Returns (tokens, accept_rate, n_steps, reply, guard_info); guard_info is None
     when no validation is enabled.
     """
+    _state, _executor = _session()
     validate_action_fn = validate_action_reply if _action_format_guard_enabled() else None
     guarded = validate_action_fn is not None or action_only
     check_thought = validate_action_fn is not None and not action_only
@@ -1259,6 +1303,7 @@ def _sample_first_token(logits: torch.Tensor, force_thinking: bool = False, acti
     force_thinking hard-selects <|thought_start|>; it is off under
     --force-thinking-steps <= 0.
     """
+    _, _executor = _session()
     if action_only:
         return torch.tensor([[ACTION_START_ID]], dtype=torch.long, device=DEVICE)
     if force_thinking:
@@ -1304,6 +1349,7 @@ def _sample_first_token(logits: torch.Tensor, force_thinking: bool = False, acti
 
 def _should_force_thinking() -> bool:
     """Force turn N when the preceding N-1 turns did not start thinking."""
+    _state, _ = _session()
     return (
         _force_thinking_steps > 0
         and _state.steps_since_thinking >= _force_thinking_steps - 1
@@ -1311,6 +1357,7 @@ def _should_force_thinking() -> bool:
 
 
 def _record_thinking_result(started_thinking: bool):
+    _state, _ = _session()
     if started_thinking:
         _state.steps_since_thinking = 0
     else:
@@ -1326,6 +1373,7 @@ def _prepare_chat(messages: list[dict], streaming: bool = False) -> tuple:
                owns eviction via _check_capacity auto_evict=True).
     Returns (prefill_msgs, images, image_wh, n_evicted, cold_start).
     images is a list of (bytes, is_jpeg) — one per image in prefill_msgs, in order."""
+    _state, _ = _session()
     if not messages:
         raise HTTPException(status_code=400, detail="messages must not be empty")
 
@@ -1468,6 +1516,7 @@ _action_window_frames = 120
 
 def _advance_context_window() -> bool:
     """Bound history after a completed turn; return whether a boundary flushed KV."""
+    _state, _ = _session()
     if _reasoning:
         source = _state.reasoning_boundary
         if source is None:
@@ -1510,6 +1559,7 @@ def _cold_messages(messages: list[dict]) -> list[dict]:
 
 def _slide_reasoning_turns(start: int, count: int) -> None:
     """Remove complete KV/MTP turns anywhere in the sparse/current layout."""
+    _state, _executor = _session()
     if count == 0:
         return
     n_turns = len(_state.turn_kv_counts)
@@ -1542,6 +1592,7 @@ def _slide_reasoning_turns(start: int, count: int) -> None:
 def _action_frames_over_window() -> int:
     """Completed action frames that must slide out so the next request holds at
     most --action-window-frames frames, including its own."""
+    _state, _ = _session()
     context = _state.reasoning_context
     if context is None:
         return 0
@@ -1555,6 +1606,7 @@ def _slide_action_window() -> int:
     recurrent state is kept, exactly as --no-reasoning evicts.  The next thought
     restores the clean checkpoint and drops the remaining frames.
     """
+    _state, _ = _session()
     excess = _action_frames_over_window()
     if not excess:
         return 0
@@ -1572,6 +1624,7 @@ def _slide_action_window() -> int:
 
 def _clear_action_frames(source: str = "action_clear") -> int:
     """Drop all cached action frames and restore the clean GDN/cursor checkpoint."""
+    _state, _executor = _session()
     prefix = _state.reasoning_prefix_turns
     n_turns = len(_state.turn_kv_counts)
     if prefix > n_turns:
@@ -1598,6 +1651,7 @@ def _clear_action_frames(source: str = "action_clear") -> int:
 
 def _compact_reasoning() -> None:
     """Fold a new thought into the reasoning prefix: clear actions, prefill R_new, slide oldest, checkpoint."""
+    _state, _executor = _session()
     pending = _state.pending_reasoning_turn
     _state.pending_reasoning_turn = None
     actions_cleared = _clear_action_frames(source="reasoning_new_thought")
@@ -1680,6 +1734,7 @@ def _record_history(user_message: dict, reply: str) -> None:
     Reasoning mode only records the turn and its boundary here; the cache work happens in
     _advance_context_window, possibly after the response is sent.
     """
+    _state, _executor = _session()
     if _reasoning:
         if _state.reasoning_context is None:
             _state.reasoning_context = ReasoningHistory(_reasoning_history_rounds)
@@ -1705,6 +1760,7 @@ def _record_history(user_message: dict, reply: str) -> None:
 
 def _reasoning_messages(messages: list[dict]) -> list[dict]:
     """Rebuild from live state after a reset instead of reusing a stale snapshot."""
+    _state, _ = _session()
     system = messages[:1] if messages and messages[0]["role"] == "system" else []
     # Shallow list copy avoids cloning historical base64 image dicts every turn.
     return system + list(_state.history) + [copy.deepcopy(messages[-1])]
@@ -1712,6 +1768,7 @@ def _reasoning_messages(messages: list[dict]) -> list[dict]:
 
 def _reset_reasoning_segment() -> None:
     """On KV pressure, drop action frames first, then the oldest reasoning round."""
+    _state, _executor = _session()
     context = _state.reasoning_context
     if len(_state.turn_kv_counts) > _state.reasoning_prefix_turns:
         _clear_action_frames(source="overflow")
@@ -1748,6 +1805,7 @@ def _snapshot_reasoning_context(allow_images: bool | None = None) -> dict:
     Raw base64 image payloads are stripped to lightweight image_ref placeholders
     by default so include_reasoning_context=true responses stay compact (< 8 KiB).
     """
+    _state, _ = _session()
     context = _state.reasoning_context
     keep_images = (
         bool(allow_images)
@@ -1801,7 +1859,8 @@ def _snapshot_reasoning_context(allow_images: bool | None = None) -> dict:
 
 def _handle_chat(messages: list[dict], max_tokens: int, parse_ms: float = 0.0, action_only: bool = False) -> tuple[str, dict]:
     """Returns (reply, log_extras) — log_extras is merged into the request event."""
-    _check_idle_reset()
+    if _check_idle_reset():
+        messages = _cold_messages(messages)
     if _stateless:
         _do_reset(source="stateless")
     if _reasoning:
@@ -1824,6 +1883,7 @@ def _handle_chat(messages: list[dict], max_tokens: int, parse_ms: float = 0.0, a
 def _run_turn(messages: list[dict], max_tokens: int, parse_ms: float, action_only: bool = False) -> tuple[str, dict]:
     """One prepare + prefill + decode attempt.  May raise _KVOverflow."""
     # Capture baseline AFTER reset so logged kv_before/pos_before reflect the actual start.
+    _state, _ = _session()
     kv_before  = _state.req.pos
     pos_before = _state.req.pos
     n_cached   = len(_state.turn_kv_counts)
@@ -1874,6 +1934,7 @@ def _stream_checked_reasoning(messages, max_tokens, base, parse_ms, action_only=
     The caller holds _inference_lock. Share the regular decode path to keep
     retry, cache bookkeeping and history publication identical for both APIs.
     """
+    _state, _executor = _session()
     def sse(obj):
         return (f"data: {json.dumps(obj)}\n\n").encode()
 
@@ -1919,6 +1980,7 @@ def _stream_chat_sync(
     before yielding chunks, so malformed thoughts/actions never reach clients and
     client disconnects (GeneratorExit) cannot leave half-written KV/GDN state.
     """
+    _state, _executor = _session()
     def _sse(obj: dict) -> bytes:
         return (f"data: {json.dumps(obj)}\n\n").encode()
 
@@ -1960,6 +2022,7 @@ app = FastAPI()
 
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request):
+    player = _players.authenticate(request) if _players is not None else None
     t_parse = time.perf_counter()
     request_id = request.headers.get("x-evaluation-request-id", "")[:128]
     raw_body = await request.body()
@@ -2011,51 +2074,56 @@ async def chat_completions(request: Request):
     model_name = os.path.basename(MODEL_PATH)
     cid        = f"chatcmpl-{uuid.uuid4().hex}"
 
-    if not _request_slot_lock.acquire(blocking=False):
-        raise HTTPException(status_code=409, detail="Model inference slot is busy")
-
+    turn = Turn(_players, player, _request_slot_lock)
     if stream:
         try:
             predecoded = await _predecode_user_image_maybe_async(cur_user)
 
-            def _prepare_stream_messages():
+            def _run_stream_locked():
+                _state, _ = _session()
                 with _inference_lock:
                     _drain_pending_context_compact_locked()
-                    # Shallow list copy on server-owned history avoids deep-copying prior base64 turns.
-                    return sys_msgs + list(_state.history) + [copy.deepcopy(cur_user)]
+                    messages = sys_msgs + list(_state.history) + [copy.deepcopy(cur_user)]
+                    return list(_stream_chat_sync(
+                        messages, max_tokens, cid, model_name,
+                        parse_ms=parse_ms, predecoded=predecoded, action_only=action_only,
+                    ))
 
-            messages = await asyncio.to_thread(_prepare_stream_messages)
-            async def _stream_chat_async():
-                try:
-                    chunks = await asyncio.to_thread(
-                        lambda: list(_stream_chat_sync(
-                            messages, max_tokens, cid, model_name,
-                            parse_ms=parse_ms, predecoded=predecoded, release_slot=False,
-                            action_only=action_only,
-                        ))
-                    )
-                    for chunk in chunks:
-                        yield chunk
-                finally:
-                    if _request_slot_lock.locked():
-                        _request_slot_lock.release()
-
-            return StreamingResponse(
-                _stream_chat_async(),
-                media_type="text/event-stream",
-                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-            )
+            chunks = await turn.run(_run_stream_locked)
         except BaseException:
-            if _request_slot_lock.locked():
-                _request_slot_lock.release()
+            turn.release()
             raise
+
+        # The validated turn is complete. A slow reader must not occupy a GPU
+        # slot. Preserve the legacy single-client reservation until SSE closes.
+        if player is not None:
+            turn.release()
+
+        async def _stream_chat_async():
+            try:
+                for chunk in chunks:
+                    yield chunk
+            finally:
+                if player is None:
+                    turn.release()
+
+        return StreamingResponse(
+            _stream_chat_async(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     t0 = time.perf_counter()
     try:
         predecoded = await _predecode_user_image_maybe_async(cur_user)
         image_predecode_ms = (time.perf_counter() - t0) * 1000
 
+        queued_at = time.perf_counter()
+
         def _run_nonstreaming_locked():
+            _state, _executor = _session()
+            if player is not None:
+                transport_timing["queue_ms"] = round((time.perf_counter() - queued_at) * 1000, 3)
             bg_task_local = None
             with _inference_lock:
                 _drain_pending_context_compact_locked()
@@ -2206,7 +2274,12 @@ async def chat_completions(request: Request):
                             finally:
                                 _restore_cpu_affinity(prev_affinity)
                         _state.pending_compact_fn = _run_deferred_compact
-                        bg_task_local = BackgroundTask(_schedule_context_compact)
+                        if player is None:
+                            bg_task_local = BackgroundTask(_schedule_context_compact)
+                        else:
+                            bg_task_local = BackgroundTask(
+                                _players.submit, player, _drain_pending_context_compact
+                            )
                     return reply_local, extras_local, total_ms_local, bg_task_local
                 except HTTPException:
                     raise
@@ -2223,10 +2296,9 @@ async def chat_completions(request: Request):
                     })
                     raise HTTPException(status_code=500, detail=f"{type(exc).__name__}: {exc}") from exc
 
-        reply, extras, total_ms, bg_task = await asyncio.to_thread(_run_nonstreaming_locked)
+        reply, extras, total_ms, bg_task = await turn.run(_run_nonstreaming_locked)
     finally:
-        if _request_slot_lock.locked():
-            _request_slot_lock.release()
+        turn.release()
 
     response_body = {
         "id":      cid,
@@ -2264,9 +2336,9 @@ async def chat_completions(request: Request):
 
 
 @app.post("/reset")
-async def reset():
-    if not _request_slot_lock.acquire(blocking=False):
-        raise HTTPException(status_code=409, detail="Model inference slot is busy")
+async def reset(request: Request = None):
+    player = _players.authenticate(request) if _players is not None else None
+    turn = Turn(_players, player, _request_slot_lock)
 
     def _run_reset_locked():
         with _inference_lock:
@@ -2275,17 +2347,18 @@ async def reset():
             _refresh_tp2_health_cache_locked()
 
     try:
-        await asyncio.to_thread(_run_reset_locked)
+        await turn.run(_run_reset_locked)
     finally:
-        if _request_slot_lock.locked():
-            _request_slot_lock.release()
+        turn.release()
     return {"status": "ok", "kv_seq": 0, "cached_turns": 0}
 
 
 @app.get("/health")
-async def health():
+async def health(request: Request = None):
+    player = _players.authenticate(request) if _players is not None else None
+    _state, _executor = _session(player)
     lock = _inference_lock
-    slot_busy = _request_slot_lock.locked()
+    slot_busy = (player.busy if player else _request_slot_lock).locked()
     lock_acquired = False if slot_busy else lock.acquire(blocking=False)
     busy = not lock_acquired
     try:
@@ -2321,6 +2394,7 @@ async def health():
                     "rank1_gdn_finite": snap["rank1_gdn_finite"],
                     "tp2_consensus_ok": snap["tp2_consensus_ok"],
                 }
+        context = _state.reasoning_context
         req_pos_val = _state.req.pos
         if busy:
             kv_seq_val = req_pos_val
@@ -2332,6 +2406,8 @@ async def health():
             "status":        "ok",
             "engine":        ENGINE,
             "busy":          busy,
+            "player_slots": len(_players.players) if _players else 1,
+            "session_busy": slot_busy,
             "action_only_supported": True,
             "action_only_protocol_version": ACTION_ONLY_PROTOCOL_VERSION,
             "action_only_streaming_supported": True,
@@ -2404,13 +2480,11 @@ async def health():
             "reasoning": _reasoning,
             "reasoning_history_rounds": _reasoning_history_rounds,
             "action_window_frames": _action_window_frames,
-            "reasoning_rounds": (len(_state.reasoning_context.reasoning)
-                                 if _state.reasoning_context is not None else 0),
+            "reasoning_rounds": len(context.reasoning) if context is not None else 0,
             "reasoning_prefix_turns": _state.reasoning_prefix_turns,
             "reasoning_refresh_every": config.get_int("REASONING_REFRESH_EVERY"),
             "reasoning_new_thoughts": _state.reasoning_new_thoughts,
-            "action_frames": (_state.reasoning_context.action_frames
-                              if _state.reasoning_context is not None else 0),
+            "action_frames": context.action_frames if context is not None else 0,
             "max_len":       _executor.max_len,
             "capacity_left": _executor.max_len - req_pos_val,
         }
@@ -2423,6 +2497,8 @@ async def health():
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--player-keys", metavar="FILE",
+                        help="One unique player token per line. Allocate one session per key.")
     parser.add_argument("--host",            default="0.0.0.0")
     parser.add_argument("--port",            type=int, default=8000)
     parser.add_argument("--log-file",        default="server.jsonl",
@@ -2531,7 +2607,16 @@ def main():
     _action_window_frames = args.action_window_frames
 
     _install_log_handlers(args.log_file)
-    init_engine()
+    if args.player_keys is not None:
+        if config.get_int("TP_SIZE") != 1 or config.get_bool("VISION_FEATURE_CACHE"):
+            parser.error("--player-keys requires TP_SIZE=1 and VISION_FEATURE_CACHE=0")
+        try:
+            player_keys = read_keys(args.player_keys)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        init_engine(player_keys)
+    else:
+        init_engine()
 
     _emit({
         "event":      "startup",

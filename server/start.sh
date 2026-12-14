@@ -18,6 +18,9 @@ Sampling flags override the corresponding environment settings:
   --reasoning-top-p FLOAT        Thought top-p (default 0.95; 0<p<=1).
   --action-temperature FLOAT     Action temperature (default 1.0; >0).
   --action-top-p FLOAT           Action top-p (default 0.99; 0<p<=1).
+Multi-player:
+  --player-keys FILE  One random token per line. Each gets a private session on
+                      one shared GPU. See docs/API.md for setup and sizing.
 Modes:
   --reasoning     (default) keep up to --reasoning-history-rounds thought rounds
                   (default 15) as a protected prefix with a clean GDN checkpoint;

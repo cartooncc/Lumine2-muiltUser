@@ -226,6 +226,8 @@ __marimo__/
 !client/lumine2_client/env/
 
 # Local environments and configuration
+players.keys
+server/server.jsonl
 .env
 .env.*
 !.env.example
