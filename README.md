@@ -68,10 +68,10 @@ On a single **RTX 5090 D v2 Windows PC**, the game and Client run natively on Wi
 
 ### 1. Clone and Prepare
 
-With Git installed, open **Windows PowerShell** in your preferred parent directory and clone the repository:
+If you downloaded the multi-player source ZIP, extract it as `Lumine2` and skip cloning. For an existing checkout, apply the supplied patch with `git am /path/to/Lumine2-multi-user.patch`. The following command clones the base repository for a fresh checkout. Apply the patch before starting the server.
 
 ```powershell
-git clone -b feat/multi-user-gpu https://github.com/cartooncc/Lumine2-muiltUser.git Lumine2
+git clone https://github.com/cartooncc/Lumine2-muiltUser.git Lumine2
 cd Lumine2
 ```
 

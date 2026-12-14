@@ -68,10 +68,10 @@
 
 ### 1. 获取源码并准备环境
 
-在已安装 Git 的 **Windows PowerShell** 中进入目标目录并克隆仓库：
+如使用多玩家源码压缩包，解压到 `Lumine2` 目录后跳过克隆步骤。已有仓库可用 `git am /path/to/Lumine2-multi-user.patch` 应用补丁。以下命令用于获取基础仓库，克隆后需先应用补丁再启动多玩家服务。
 
 ```powershell
-git clone -b feat/multi-user-gpu https://github.com/cartooncc/Lumine2-muiltUser.git Lumine2
+git clone https://github.com/cartooncc/Lumine2-muiltUser.git Lumine2
 cd Lumine2
 ```
 
